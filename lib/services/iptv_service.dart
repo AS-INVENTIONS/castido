@@ -90,8 +90,11 @@ class IptvService {
     final hash = md5.convert(utf8.encode(source.url)).toString();
     final cacheFile = File('${cacheDir.path}/$hash.m3u');
 
-    String raw;
-    if (forceRefresh || !await cacheFile.exists()) {
+    String raw = '';
+    if (!forceRefresh && await cacheFile.exists()) {
+      raw = await cacheFile.readAsString();
+    }
+    if (raw.trim().isEmpty) {
       final res = await http
           .get(Uri.parse(source.url), headers: {'User-Agent': TraiService.userAgent})
           .timeout(const Duration(seconds: 15));
@@ -99,9 +102,9 @@ class IptvService {
         throw Exception('HTTP ${res.statusCode}');
       }
       raw = res.body;
-      await cacheFile.writeAsString(raw);
-    } else {
-      raw = await cacheFile.readAsString();
+      if (raw.trim().isNotEmpty) {
+        await cacheFile.writeAsString(raw);
+      }
     }
 
     return parseM3uContent(raw);

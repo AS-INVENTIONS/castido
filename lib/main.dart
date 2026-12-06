@@ -97,6 +97,14 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
   Future<void> _bootstrap() async {
     await _loadHomeChannels();
     await _loadSavedApiUrl();
+    final cachedNorms = await TraiService.loadCachedTraiNorms();
+    if (cachedNorms.isNotEmpty && mounted) {
+      setState(() {
+        _traiNorms = cachedNorms;
+        _traiMessage = 'TRAI Cached (${cachedNorms.length} FTA channels)';
+        _traiOk = true;
+      });
+    }
     _syncTrai();
     _loadPlaylist(forceRefresh: false);
     _pollOnce();
@@ -317,6 +325,8 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
       setState(() {
         _searchResults = [];
         _availableGroups = ['All'];
+        _iptvStatusMsg =
+            'TRAI Official FTA list required for this source — tap Sync or Import .xlsx.';
       });
       return;
     }
@@ -370,33 +380,32 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
         _bannerText = 'Cast Failed: $e';
         _bannerTone = const Color(0xFFEF4444);
       });
-      _showToast('Device offline — tap Watch to preview on phone.', isError: true);
+      _showToast('Device offline — tap Preview to watch on phone.', isError: true);
     }
   }
 
   void _openPreview(ChannelItem ch) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => PreviewPlayerSheet(
-        channel: ch,
-        onCastToTv: () => _castChannel(ch),
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PreviewPlayerPage(
+          channel: ch,
+          onCastToTv: () => _castChannel(ch),
+        ),
       ),
     );
   }
 
-  Future<void> _verifyAndSaveToHome(ChannelItem ch) async {
+  Future<bool> _verifyAndSaveToHome(ChannelItem ch) async {
     if (_homeChannels.any((e) => e.url == ch.url)) {
       _showToast('"${ch.name}" is already saved to Home.');
-      return;
+      return true;
     }
     setState(() => _verifyingUrl = ch.url);
     final res = await IptvService.verifyStreamRealData(
       ch.url,
       userAgent: ch.userAgent,
     );
-    if (!mounted) return;
+    if (!mounted) return false;
     setState(() => _verifyingUrl = '');
 
     if (!res.ok) {
@@ -420,7 +429,7 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
           ],
         ),
       );
-      if (proceed != true) return;
+      if (proceed != true) return false;
     }
 
     setState(() => _homeChannels.add(ch));
@@ -430,6 +439,7 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
           ? '"${ch.name}" ${res.info} & saved!'
           : '"${ch.name}" saved to Home.',
     );
+    return true;
   }
 
   void _openAddStreamSheet() {
@@ -540,8 +550,12 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
                             logo: logo,
                             group: 'FTA Stream',
                           );
-                          await _verifyAndSaveToHome(item);
-                          if (ctx.mounted) Navigator.pop(ctx);
+                          final saved = await _verifyAndSaveToHome(item);
+                          if (saved && ctx.mounted) {
+                            Navigator.pop(ctx);
+                          } else if (ctx.mounted) {
+                            setSheetState(() => submitting = false);
+                          }
                         },
                   child: Text(submitting ? 'Verifying...' : 'Verify & Add'),
                 ),
@@ -550,7 +564,11 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
           ),
         ),
       ),
-    );
+    ).whenComplete(() {
+      urlCtrl.dispose();
+      nameCtrl.dispose();
+      logoCtrl.dispose();
+    });
   }
 
   Future<void> _callApiAction(
@@ -1177,10 +1195,30 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
                                     IconButton(
                                       visualDensity: VisualDensity.compact,
                                       onPressed: () async {
-                                        if (realIdx >= 0) {
-                                          setState(
-                                            () => _homeChannels.removeAt(realIdx),
-                                          );
+                                        if (realIdx < 0) return;
+                                        final confirm = await showDialog<bool>(
+                                          context: context,
+                                          builder: (ctx) => AlertDialog(
+                                            backgroundColor: const Color(0xFF1E293B),
+                                            title: const Text('Remove Channel'),
+                                            content: Text('Remove "${ch.name}" from Home?'),
+                                            actions: [
+                                              TextButton(
+                                                onPressed: () => Navigator.pop(ctx, false),
+                                                child: const Text('Cancel'),
+                                              ),
+                                              ElevatedButton(
+                                                style: ElevatedButton.styleFrom(
+                                                  backgroundColor: const Color(0xFFEF4444),
+                                                ),
+                                                onPressed: () => Navigator.pop(ctx, true),
+                                                child: const Text('Remove'),
+                                              ),
+                                            ],
+                                          ),
+                                        );
+                                        if (confirm == true && mounted) {
+                                          setState(() => _homeChannels.removeWhere((e) => e.url == ch.url));
                                           await _saveHomeChannels();
                                         }
                                       },

@@ -18,6 +18,7 @@ dependencies:
   media_kit: ^1.2.6
   media_kit_video: ^2.0.1
   media_kit_libs_video: ^1.0.7
+  android_intent_plus: ^6.1.0
   file_picker: ^10.2.4
   crypto: ^3.0.5
 

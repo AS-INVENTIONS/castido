@@ -208,6 +208,21 @@ class TraiService {
     return null;
   }
 
+  static Future<Set<String>> loadCachedTraiNorms() async {
+    try {
+      final dir = await _traiCacheDir();
+      final jsonFile = File('${dir.path}/trai_fta_channels.json');
+      if (!await jsonFile.exists()) return {};
+      final list = jsonDecode(await jsonFile.readAsString()) as List<dynamic>;
+      return list
+          .map((e) => (e as Map<String, dynamic>)['norm']?.toString() ?? '')
+          .where((n) => n.isNotEmpty)
+          .toSet();
+    } catch (_) {
+      return {};
+    }
+  }
+
   static Future<TraiSyncResult> syncTraiFtaList() async {
     final dir = await _traiCacheDir();
     final jsonFile = File('${dir.path}/trai_fta_channels.json');

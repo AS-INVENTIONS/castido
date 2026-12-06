@@ -42,7 +42,9 @@ jobs:
         run: flutter pub get
 
       - name: Build release APK (split per ABI for fast download)
-        run: flutter build apk --release --split-per-abi
+        run: |
+          sed -i 's/-Xmx[0-9]*m/-Xmx4096m/' android/gradle.properties || true
+          flutter build apk --release --split-per-abi
 
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
