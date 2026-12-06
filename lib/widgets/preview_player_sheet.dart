@@ -99,15 +99,30 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
     return fatalHints.any(low.contains);
   }
 
-  Future<void> _applyMpvLiveOptions(Player player) async {
+  Future<void> _applyMpvLiveOptions(
+    Player player, {
+    required bool useSoftwareDecode,
+  }) async {
     if (player.platform is! NativePlayer) return;
     final np = player.platform as NativePlayer;
     final props = <String, String>{
-      'force-seekable': 'yes',
       'cache': 'yes',
+      'cache-secs': '15',
+      'demuxer-readahead-secs': '15',
+      'demuxer-max-bytes': '33554432',
+      'demuxer-max-back-bytes': '16777216',
+      'cache-pause': 'yes',
+      'cache-pause-initial': 'yes',
+      'cache-pause-wait': '3',
+      'framedrop': 'vo',
+      'video-sync': 'audio',
+      'hwdec': useSoftwareDecode ? 'no' : 'auto-safe',
+      if (useSoftwareDecode) 'vd-lavc-threads': '4',
+      if (useSoftwareDecode) 'vd-lavc-fast': 'yes',
       'tls-verify': 'no',
+      'network-timeout': '15',
       'demuxer-lavf-o':
-          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+          'http_persistent=1,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
     };
     for (final entry in props.entries) {
       try {
@@ -145,14 +160,13 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
         : TraiService.userAgent;
 
     final player = Player();
-    await _applyMpvLiveOptions(player);
-
     final controller = VideoController(
       player,
       configuration: VideoControllerConfiguration(
         enableHardwareAcceleration: !useSoftwareDecode,
       ),
     );
+    await _applyMpvLiveOptions(player, useSoftwareDecode: useSoftwareDecode);
 
     _player = player;
     _videoController = controller;
