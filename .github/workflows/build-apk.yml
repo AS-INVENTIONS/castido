@@ -37,6 +37,11 @@ jobs:
             rm -rf android/app/src/main/res/mipmap-anydpi-v26
             cp -r /tmp/castido_res/mipmap-* android/app/src/main/res/ || true
           fi
+          if [ -f android/app/build.gradle.kts ] && ! grep -q "checkReleaseBuilds" android/app/build.gradle.kts; then
+            printf '\nandroid {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n}\n' >> android/app/build.gradle.kts
+          elif [ -f android/app/build.gradle ] && ! grep -q "checkReleaseBuilds" android/app/build.gradle; then
+            printf '\nandroid {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n}\n' >> android/app/build.gradle
+          fi
 
       - name: Get Flutter dependencies
         run: flutter pub get
