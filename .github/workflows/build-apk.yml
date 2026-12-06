@@ -1,0 +1,51 @@
+name: Build Flutter Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Initialize Android platform scaffolding preserving manifest, gradle, and Castido icon
+        run: |
+          if [ ! -f android/build.gradle ] && [ ! -f android/build.gradle.kts ]; then
+            cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml
+            cp android/gradle.properties /tmp/gradle.properties
+            mkdir -p /tmp/castido_res
+            cp -r android/app/src/main/res/mipmap-* /tmp/castido_res/ || true
+            flutter create --platforms=android --org com.asinventions --project-name castido .
+            cp /tmp/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+            cp /tmp/gradle.properties android/gradle.properties
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            cp -r /tmp/castido_res/mipmap-* android/app/src/main/res/ || true
+          fi
+
+      - name: Get Flutter dependencies
+        run: flutter pub get
+
+      - name: Build release APK (split per ABI for fast download)
+        run: flutter build apk --release --split-per-abi
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: castido-apks
+          path: build/app/outputs/flutter-apk/*.apk
