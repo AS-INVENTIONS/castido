@@ -5,7 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 import '../models/channel_models.dart';
+import '../services/local_hls_proxy.dart';
 import '../services/trai_service.dart';
 
 class PreviewPlayerPage extends StatefulWidget {
@@ -23,9 +26,19 @@ class PreviewPlayerPage extends StatefulWidget {
 }
 
 class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
+  // Web HLS.js engine
+  WebViewController? _webCtrl;
+  bool _useWebHls = true;
+  bool _triedMpvFallback = false;
+
+  // Native MPV (media_kit) fallback engine
   Player? _player;
   VideoController? _videoController;
   final List<StreamSubscription<dynamic>> _subs = [];
+  Timer? _mpvWatchdogTimer;
+  Duration? _lastMpvPos;
+  int _mpvStuckTicks = 0;
+
   Timer? _hideControlsTimer;
   Timer? _loadTimeoutTimer;
 
@@ -44,27 +57,156 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
   @override
   void initState() {
     super.initState();
-    _initPlayer(useSoftwareDecode: false);
+    _startWebHlsEngine();
   }
 
-  Future<void> _disposePlayer() async {
+  Future<void> _cleanupEngines() async {
     _hideControlsTimer?.cancel();
     _loadTimeoutTimer?.cancel();
+    _mpvWatchdogTimer?.cancel();
+
+    final web = _webCtrl;
+    _webCtrl = null;
+    if (web != null) {
+      try {
+        await web.loadRequest(Uri.parse('about:blank'));
+      } catch (_) {}
+    }
+
     for (final s in _subs) {
       await s.cancel();
     }
     _subs.clear();
-    final old = _player;
+    final oldPlayer = _player;
     _player = null;
     _videoController = null;
-    if (old != null) {
-      await old.dispose();
+    if (oldPlayer != null) {
+      await oldPlayer.dispose();
     }
   }
 
-  bool _isFatalStreamError(String raw) {
+  void _scheduleHideControls() {
+    _hideControlsTimer?.cancel();
+    if (_playing && _error == null) {
+      _hideControlsTimer = Timer(const Duration(seconds: 4), () {
+        if (mounted && _playing) {
+          setState(() => _showControls = false);
+        }
+      });
+    }
+  }
+
+  Future<void> _startWebHlsEngine() async {
+    if (!mounted) return;
+    setState(() {
+      _useWebHls = true;
+      _loading = true;
+      _buffering = true;
+      _playing = false;
+      _hasVideoFrames = false;
+      _error = null;
+      _showControls = true;
+    });
+
+    await _cleanupEngines();
+
+    try {
+      await LocalHlsProxy.instance.ensureStarted();
+      final ua = widget.channel.userAgent.isNotEmpty
+          ? widget.channel.userAgent
+          : TraiService.userAgent;
+      final playerUrl = LocalHlsProxy.instance.buildPlayerUrl(
+        widget.channel.url,
+        userAgent: ua,
+      );
+
+      final ctrl = WebViewController();
+      await ctrl.setJavaScriptMode(JavaScriptMode.unrestricted);
+      await ctrl.setBackgroundColor(Colors.black);
+      await ctrl.addJavaScriptChannel(
+        'CastidoPlayer',
+        onMessageReceived: (JavaScriptMessage msg) {
+          if (!mounted || !_useWebHls) return;
+          final text = msg.message;
+          if (text == 'playing') {
+            _loadTimeoutTimer?.cancel();
+            setState(() {
+              _loading = false;
+              _buffering = false;
+              _playing = true;
+              _hasVideoFrames = true;
+              _error = null;
+            });
+            _scheduleHideControls();
+          } else if (text == 'buffering') {
+            setState(() => _buffering = true);
+          } else if (text == 'paused') {
+            setState(() {
+              _playing = false;
+              _showControls = true;
+            });
+          } else if (text == 'muted') {
+            setState(() => _muted = true);
+          } else if (text == 'tap') {
+            setState(() => _showControls = !_showControls);
+            if (_showControls) _scheduleHideControls();
+          } else if (text.startsWith('fatal:')) {
+            _loadTimeoutTimer?.cancel();
+            if (!_triedMpvFallback) {
+              _triedMpvFallback = true;
+              _startMpvEngine(useSoftwareDecode: false);
+            } else {
+              setState(() {
+                _loading = false;
+                _buffering = false;
+                _error = 'Stream failed (${text.substring(6)})';
+                _showControls = true;
+              });
+            }
+          }
+        },
+      );
+
+      if (ctrl.platform is AndroidWebViewController) {
+        final androidCtrl = ctrl.platform as AndroidWebViewController;
+        await androidCtrl.setMediaPlaybackRequiresUserGesture(false);
+      }
+
+      _loadTimeoutTimer = Timer(const Duration(seconds: 18), () {
+        if (!mounted || !_useWebHls || _hasVideoFrames || _error != null) return;
+        if (!_triedMpvFallback) {
+          _triedMpvFallback = true;
+          _startMpvEngine(useSoftwareDecode: false);
+        } else {
+          setState(() {
+            _loading = false;
+            _buffering = false;
+            _error = 'Stream took too long to load. Try MPV or MX / VLC.';
+            _showControls = true;
+          });
+        }
+      });
+
+      if (!mounted) return;
+      setState(() => _webCtrl = ctrl);
+      await ctrl.loadRequest(Uri.parse(playerUrl));
+    } catch (e) {
+      if (!_triedMpvFallback) {
+        _triedMpvFallback = true;
+        await _startMpvEngine(useSoftwareDecode: false);
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _buffering = false;
+        _error = 'Preview failed: $e';
+      });
+    }
+  }
+
+  bool _isFatalMpvError(String raw) {
     final low = raw.toLowerCase();
-    // Ignore non-fatal mpv warnings such as "--force-seekable=yes" on live IPTV
     const ignored = [
       'force-seekable',
       'cannot seek',
@@ -105,24 +247,19 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
   }) async {
     if (player.platform is! NativePlayer) return;
     final np = player.platform as NativePlayer;
+    // Live HLS tuning for media_kit: disable static-file buffer lockup
     final props = <String, String>{
-      'cache': 'yes',
-      'cache-secs': '15',
-      'demuxer-readahead-secs': '15',
-      'demuxer-max-bytes': '33554432',
-      'demuxer-max-back-bytes': '16777216',
-      'cache-pause': 'yes',
-      'cache-pause-initial': 'yes',
-      'cache-pause-wait': '3',
+      'cache': 'no',
+      'untimed': 'yes',
+      'hwdec': useSoftwareDecode ? 'no' : 'mediacodec',
       'framedrop': 'vo',
-      'video-sync': 'audio',
-      'hwdec': useSoftwareDecode ? 'no' : 'auto-safe',
+      'video-sync': 'display-resample',
       if (useSoftwareDecode) 'vd-lavc-threads': '4',
       if (useSoftwareDecode) 'vd-lavc-fast': 'yes',
       'tls-verify': 'no',
       'network-timeout': '15',
       'demuxer-lavf-o':
-          'http_persistent=1,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+          'http_persistent=1,live_start_index=-1,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
     };
     for (final entry in props.entries) {
       try {
@@ -131,29 +268,20 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
     }
   }
 
-  void _scheduleHideControls() {
-    _hideControlsTimer?.cancel();
-    if (_playing && _error == null) {
-      _hideControlsTimer = Timer(const Duration(seconds: 4), () {
-        if (mounted && _playing) {
-          setState(() => _showControls = false);
-        }
-      });
-    }
-  }
-
-  Future<void> _initPlayer({required bool useSoftwareDecode}) async {
+  Future<void> _startMpvEngine({required bool useSoftwareDecode}) async {
     if (!mounted) return;
     setState(() {
+      _useWebHls = false;
       _loading = true;
       _buffering = true;
+      _playing = false;
       _hasVideoFrames = false;
       _error = null;
       _swDecode = useSoftwareDecode;
       _showControls = true;
     });
 
-    await _disposePlayer();
+    await _cleanupEngines();
 
     final ua = widget.channel.userAgent.isNotEmpty
         ? widget.channel.userAgent
@@ -170,25 +298,49 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
 
     _player = player;
     _videoController = controller;
+    _lastMpvPos = null;
+    _mpvStuckTicks = 0;
 
     _loadTimeoutTimer = Timer(const Duration(seconds: 16), () {
-      if (!mounted || _hasVideoFrames || _error != null) return;
+      if (!mounted || _useWebHls || _hasVideoFrames || _error != null) return;
       if (!useSoftwareDecode && !_triedSwFallback) {
         _triedSwFallback = true;
-        _initPlayer(useSoftwareDecode: true);
+        _startMpvEngine(useSoftwareDecode: true);
       } else {
         setState(() {
           _loading = false;
           _buffering = false;
-          _error = 'Stream took too long to respond. Try MX / VLC or Retry.';
+          _error = 'Stream took too long to respond. Try HLS.js or MX / VLC.';
           _showControls = true;
         });
       }
     });
 
+    _mpvWatchdogTimer = Timer.periodic(const Duration(seconds: 4), (_) async {
+      if (!mounted || _useWebHls || _player == null) return;
+      if (_playing) {
+        final pos = _player!.state.position;
+        if (_lastMpvPos != null && pos == _lastMpvPos) {
+          _mpvStuckTicks++;
+          if (_mpvStuckTicks >= 3) {
+            _mpvStuckTicks = 0;
+            try {
+              await _player!.open(
+                Media(widget.channel.url, httpHeaders: {'User-Agent': ua}),
+                play: true,
+              );
+            } catch (_) {}
+          }
+        } else {
+          _mpvStuckTicks = 0;
+        }
+        _lastMpvPos = pos;
+      }
+    });
+
     _subs.add(
       player.stream.playing.listen((isPlaying) {
-        if (!mounted) return;
+        if (!mounted || _useWebHls) return;
         setState(() {
           _playing = isPlaying;
           if (isPlaying) _loading = false;
@@ -199,14 +351,14 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
 
     _subs.add(
       player.stream.buffering.listen((isBuffering) {
-        if (!mounted) return;
+        if (!mounted || _useWebHls) return;
         setState(() => _buffering = isBuffering);
       }),
     );
 
     _subs.add(
       player.stream.width.listen((w) {
-        if (!mounted) return;
+        if (!mounted || _useWebHls) return;
         if (w != null && w > 0) {
           _loadTimeoutTimer?.cancel();
           setState(() {
@@ -221,13 +373,13 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
 
     _subs.add(
       player.stream.error.listen((errMsg) {
-        if (!mounted || errMsg.trim().isEmpty) return;
-        if (_hasVideoFrames || !_isFatalStreamError(errMsg)) return;
+        if (!mounted || _useWebHls || errMsg.trim().isEmpty) return;
+        if (_hasVideoFrames || !_isFatalMpvError(errMsg)) return;
         _loadTimeoutTimer?.cancel();
 
         if (!useSoftwareDecode && !_triedSwFallback) {
           _triedSwFallback = true;
-          _initPlayer(useSoftwareDecode: true);
+          _startMpvEngine(useSoftwareDecode: true);
           return;
         }
         setState(() {
@@ -255,7 +407,7 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
       _loadTimeoutTimer?.cancel();
       if (!useSoftwareDecode && !_triedSwFallback) {
         _triedSwFallback = true;
-        await _initPlayer(useSoftwareDecode: true);
+        await _startMpvEngine(useSoftwareDecode: true);
         return;
       }
       if (!mounted) return;
@@ -285,6 +437,37 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
     _scheduleHideControls();
   }
 
+  Future<void> _togglePlayPause() async {
+    if (_useWebHls && _webCtrl != null) {
+      await _webCtrl!.runJavaScript('window.__castidoPlayToggle && window.__castidoPlayToggle();');
+    } else if (_player != null) {
+      await _player!.playOrPause();
+    }
+    _scheduleHideControls();
+  }
+
+  Future<void> _toggleMute() async {
+    final nextMuted = !_muted;
+    if (_useWebHls && _webCtrl != null) {
+      await _webCtrl!.runJavaScript('window.__castidoSetMuted && window.__castidoSetMuted($nextMuted);');
+    } else if (_player != null) {
+      await _player!.setVolume(nextMuted ? 0.0 : 100.0);
+    }
+    if (!mounted) return;
+    setState(() => _muted = nextMuted);
+    _scheduleHideControls();
+  }
+
+  Future<void> _toggleFitFill() async {
+    final nextFill = !_fillScreen;
+    if (_useWebHls && _webCtrl != null) {
+      await _webCtrl!.runJavaScript('window.__castidoSetFit && window.__castidoSetFit($nextFill);');
+    }
+    if (!mounted) return;
+    setState(() => _fillScreen = nextFill);
+    _scheduleHideControls();
+  }
+
   Future<void> _openExternalPlayer() async {
     if (!Platform.isAndroid) return;
     try {
@@ -309,6 +492,9 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
   void dispose() {
     _hideControlsTimer?.cancel();
     _loadTimeoutTimer?.cancel();
+    _mpvWatchdogTimer?.cancel();
+    _webCtrl?.loadRequest(Uri.parse('about:blank'));
+    _webCtrl = null;
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     for (final s in _subs) {
@@ -319,42 +505,55 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
     super.dispose();
   }
 
-  Widget _buildVideoSurface(VideoController? controller, Player? player) {
+  Widget _buildVideoSurface() {
+    final videoChild = _useWebHls
+        ? (_webCtrl != null && _error == null
+            ? WebViewWidget(controller: _webCtrl!)
+            : const SizedBox.shrink())
+        : (_videoController != null && _error == null
+            ? SizedBox.expand(
+                child: Video(
+                  controller: _videoController!,
+                  controls: NoVideoControls,
+                  fit: _fillScreen ? BoxFit.cover : BoxFit.contain,
+                ),
+              )
+            : const SizedBox.shrink());
+
     return GestureDetector(
-      behavior: HitTestBehavior.opaque,
+      behavior: HitTestBehavior.translucent,
       onTap: () {
-        setState(() => _showControls = !_showControls);
-        if (_showControls) _scheduleHideControls();
+        if (!_useWebHls) {
+          setState(() => _showControls = !_showControls);
+          if (_showControls) _scheduleHideControls();
+        }
       },
       child: Container(
         color: Colors.black,
         child: Stack(
           alignment: Alignment.center,
           children: [
-            if (controller != null && _error == null)
-              SizedBox.expand(
-                child: Video(
-                  controller: controller,
-                  controls: NoVideoControls,
-                  fit: _fillScreen ? BoxFit.cover : BoxFit.contain,
-                ),
-              ),
+            videoChild,
             if ((_loading || _buffering) && _error == null)
-              Container(
-                color: _loading ? Colors.black87 : Colors.black26,
-                alignment: Alignment.center,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const CircularProgressIndicator(color: Color(0xFF3B82F6)),
-                    if (_loading) ...[
-                      const SizedBox(height: 10),
-                      const Text(
-                        'Connecting to live stream...',
-                        style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                      ),
+              IgnorePointer(
+                child: Container(
+                  color: _loading ? Colors.black87 : Colors.black26,
+                  alignment: Alignment.center,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const CircularProgressIndicator(color: Color(0xFF3B82F6)),
+                      if (_loading) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          _useWebHls
+                              ? 'Starting HLS.js web player...'
+                              : 'Starting MPV player...',
+                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             if (_error != null)
@@ -386,23 +585,29 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
                       children: [
                         OutlinedButton(
                           onPressed: () {
-                            _triedSwFallback = false;
-                            _initPlayer(useSoftwareDecode: false);
+                            if (_useWebHls) {
+                              _startWebHlsEngine();
+                            } else {
+                              _triedSwFallback = false;
+                              _startMpvEngine(useSoftwareDecode: false);
+                            }
                           },
                           child: const Text('Retry'),
                         ),
-                        if (!_swDecode)
-                          ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: const Color(0xFF334155),
-                              foregroundColor: Colors.white,
-                            ),
-                            onPressed: () {
-                              _triedSwFallback = true;
-                              _initPlayer(useSoftwareDecode: true);
-                            },
-                            child: const Text('SW Decode'),
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF334155),
+                            foregroundColor: Colors.white,
                           ),
+                          onPressed: () {
+                            if (_useWebHls) {
+                              _startMpvEngine(useSoftwareDecode: false);
+                            } else {
+                              _startWebHlsEngine();
+                            }
+                          },
+                          child: Text(_useWebHls ? 'Try MPV' : 'Try HLS.js'),
+                        ),
                         ElevatedButton.icon(
                           style: ElevatedButton.styleFrom(
                             backgroundColor: const Color(0xFF10B981),
@@ -449,7 +654,7 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
                   ),
                 ),
               ),
-            if (!_loading && _error == null && player != null && _showControls)
+            if (!_loading && _error == null && _showControls)
               Positioned(
                 bottom: 10,
                 left: 12,
@@ -466,10 +671,7 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
                       children: [
                         IconButton(
                           visualDensity: VisualDensity.compact,
-                          onPressed: () {
-                            player.playOrPause();
-                            _scheduleHideControls();
-                          },
+                          onPressed: _togglePlayPause,
                           icon: Icon(
                             _playing ? Icons.pause : Icons.play_arrow,
                             color: Colors.white,
@@ -477,13 +679,7 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
                         ),
                         IconButton(
                           visualDensity: VisualDensity.compact,
-                          onPressed: () async {
-                            final nextMuted = !_muted;
-                            await player.setVolume(nextMuted ? 0.0 : 100.0);
-                            if (!mounted) return;
-                            setState(() => _muted = nextMuted);
-                            _scheduleHideControls();
-                          },
+                          onPressed: _toggleMute,
                           icon: Icon(
                             _muted ? Icons.volume_off : Icons.volume_up,
                             color: Colors.white,
@@ -493,10 +689,7 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
                         IconButton(
                           tooltip: _fillScreen ? 'Fit Video' : 'Fill Screen',
                           visualDensity: VisualDensity.compact,
-                          onPressed: () {
-                            setState(() => _fillScreen = !_fillScreen);
-                            _scheduleHideControls();
-                          },
+                          onPressed: _toggleFitFill,
                           icon: Icon(
                             _fillScreen ? Icons.fit_screen : Icons.crop_free,
                             color: Colors.white,
@@ -524,8 +717,9 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
 
   @override
   Widget build(BuildContext context) {
-    final controller = _videoController;
-    final player = _player;
+    final engineLabel = _useWebHls
+        ? 'HLS.js (Web Engine)'
+        : (_swDecode ? 'MPV · SW Decode' : 'MPV · Auto Decode');
 
     return PopScope(
       canPop: !_fullscreen,
@@ -551,23 +745,43 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
                       style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                     ),
                     Text(
-                      '${widget.channel.group} · ${_swDecode ? "SW Decode" : "Auto Decode"}',
+                      '${widget.channel.group} · $engineLabel',
                       style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
                     ),
                   ],
                 ),
                 actions: [
-                  IconButton(
-                    tooltip: _swDecode ? 'Switch to Auto Decode' : 'Force SW Decode',
+                  TextButton(
                     onPressed: () {
-                      _triedSwFallback = true;
-                      _initPlayer(useSoftwareDecode: !_swDecode);
+                      if (_useWebHls) {
+                        _triedSwFallback = false;
+                        _startMpvEngine(useSoftwareDecode: false);
+                      } else {
+                        _triedMpvFallback = false;
+                        _startWebHlsEngine();
+                      }
                     },
-                    icon: Icon(
-                      _swDecode ? Icons.memory : Icons.speed,
-                      color: const Color(0xFF94A3B8),
+                    child: Text(
+                      _useWebHls ? 'MPV' : 'HLS.js',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF3B82F6),
+                      ),
                     ),
                   ),
+                  if (!_useWebHls)
+                    IconButton(
+                      tooltip: _swDecode ? 'Switch to Auto Decode' : 'Force SW Decode',
+                      onPressed: () {
+                        _triedSwFallback = true;
+                        _startMpvEngine(useSoftwareDecode: !_swDecode);
+                      },
+                      icon: Icon(
+                        _swDecode ? Icons.memory : Icons.speed,
+                        color: const Color(0xFF94A3B8),
+                      ),
+                    ),
                   IconButton(
                     tooltip: 'Fullscreen',
                     onPressed: () => _setFullscreen(true),
@@ -576,13 +790,13 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
                 ],
               ),
         body: _fullscreen
-            ? SizedBox.expand(child: _buildVideoSurface(controller, player))
+            ? SizedBox.expand(child: _buildVideoSurface())
             : Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   AspectRatio(
                     aspectRatio: 16 / 9,
-                    child: _buildVideoSurface(controller, player),
+                    child: _buildVideoSurface(),
                   ),
                   Expanded(
                     child: SingleChildScrollView(
@@ -630,7 +844,7 @@ class _PreviewPlayerPageState extends State<PreviewPlayerPage> {
                                       ),
                                       const SizedBox(height: 2),
                                       Text(
-                                        '${widget.channel.group} · Live FTA Stream',
+                                        '${widget.channel.group} · $engineLabel',
                                         style: const TextStyle(
                                           fontSize: 12,
                                           color: Color(0xFF94A3B8),
