@@ -1,0 +1,47 @@
+name: Build Flutter Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Initialize Android platform scaffolding preserving custom manifest and gradle settings
+        run: |
+          if [ ! -f android/build.gradle ] && [ ! -f android/build.gradle.kts ]; then
+            cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml
+            cp android/gradle.properties /tmp/gradle.properties
+            flutter create --platforms=android --org com.asinventions.castido .
+            cp /tmp/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+            cp /tmp/gradle.properties android/gradle.properties
+          fi
+
+      - name: Get Flutter dependencies
+        run: flutter pub get
+
+      - name: Build release APK (split per ABI for fast download)
+        run: flutter build apk --release --split-per-abi
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: castido-apks
+          path: build/app/outputs/flutter-apk/*.apk
